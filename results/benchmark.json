@@ -1,0 +1,50 @@
+{
+  "environment": {
+    "python": "3.14.4",
+    "numpy": "2.5.5",
+    "torch": "2.15.0+cpu",
+    "jax": "0.12.1",
+    "platform": "Linux-5.15.167.4-microsoft-standard-WSL2-x86_64-with-glibc2.39"
+  },
+  "config": {
+    "vocab_size": 256,
+    "d_model": 64,
+    "n_heads": 4,
+    "n_layers": 2,
+    "d_ff": 256,
+    "max_seq_len": 256,
+    "seed": 0
+  },
+  "correctness": {
+    "blockwise_vs_reference_max_abs": 6.661338147750939e-16,
+    "kv_cache_vs_full_max_abs": 3.9672890905784186e-07,
+    "torch_vs_numpy_max_abs": 9.004303376247691e-07,
+    "jax_vs_numpy_max_abs": 6.805510557872374e-07,
+    "int8_logits_rel_error": 0.011033398328377462,
+    "cached_generation_matches_uncached": true
+  },
+  "correctness_passed": true,
+  "generation": {
+    "generate_cached_s": 0.019523206996382214,
+    "generate_uncached_s": 0.15019167299033143,
+    "generate_cached_int8_s": 0.020644945994718,
+    "cached_tokens_per_s": 3278.1499480008406,
+    "kv_cache_speedup_x": 7.6929816406783464,
+    "weight_bytes_fp32": 525568,
+    "weight_bytes_int8": 235264
+  },
+  "attention": {
+    "T=128": {
+      "reference_s": 0.0004143670084886253,
+      "blockwise_s": 0.000442777993157506
+    },
+    "T=512": {
+      "reference_s": 0.015753715997561812,
+      "blockwise_s": 0.008836502995109186
+    }
+  },
+  "torch_training": {
+    "loss_start": 5.724114894866943,
+    "loss_end": 0.01584223471581936
+  }
+}
