@@ -1,7 +1,8 @@
 """Correctness checks and benchmarks for the inference lab.
 
 ``python -m inference_lab`` prints a JSON report and exits with status 1 when
-a correctness check fails, so it can gate CI.
+a correctness check fails, so it can gate CI. ``--kernel fault-...`` swaps in a
+deliberately broken attention kernel to show that the gate catches it.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -20,7 +22,7 @@ import torch
 
 from .attention import blockwise_attention, reference_attention
 from .jax_backend import jax_forward
-from .model import ModelConfig, TinyDecoder
+from .model import KERNEL_NAMES, ModelConfig, TinyDecoder, attend
 from .quantize import QuantizedWeight
 from .torch_backend import TorchDecoder, train_steps
 
@@ -55,32 +57,41 @@ def best_time(fn: Callable[[], object], repeats: int) -> float:
     return min(times)
 
 
-def correctness_checks(model: TinyDecoder) -> dict[str, float | bool]:
-    """Compare every fast path against its reference counterpart."""
+def correctness_checks(
+    model: TinyDecoder, kernel: str = "blockwise"
+) -> dict[str, float | bool]:
+    """Compare every fast path, using attention ``kernel``, against a reference.
+
+    The references are: :func:`reference_attention` for the kernel itself,
+    full-sequence recomputation for the KV cache, and the independent PyTorch
+    (``scaled_dot_product_attention``) and JAX implementations for the model.
+    """
     rng = np.random.default_rng(model.cfg.seed + 1)
 
     shape = (model.cfg.n_heads, 37, model.cfg.head_dim)
     q, k, v = (rng.standard_normal(shape).astype(np.float32) for _ in range(3))
     kernel_diff = np.max(
-        np.abs(blockwise_attention(q, k, v, 0, 8) - reference_attention(q, k, v, 0))
+        np.abs(attend(kernel, q, k, v, 0, 8) - reference_attention(q, k, v, 0))
     )
 
     tokens = [int(t) for t in rng.integers(0, model.cfg.vocab_size, size=24)]
-    full = model.forward(tokens)
+    full = model.forward(tokens, attention=kernel, block_size=8)
     cache = model.new_cache()
-    stepwise = np.concatenate([model.forward([t], cache) for t in tokens])
+    stepwise = np.concatenate(
+        [model.forward([t], cache, attention=kernel, block_size=8) for t in tokens]
+    )
     cache_diff = np.max(np.abs(stepwise - full))
 
     torch_diff = np.max(np.abs(TorchDecoder.from_numpy(model).logits(tokens) - full))
     jax_diff = np.max(np.abs(jax_forward(model, tokens) - full))
 
-    quant_logits = model.quantized().forward(tokens)
+    quant_logits = model.quantized().forward(tokens, attention=kernel, block_size=8)
     rel_err = np.linalg.norm(quant_logits - full) / np.linalg.norm(full)
 
     prompt = tokens[:4]
-    same = model.generate(prompt, 12, use_cache=True) == model.generate(
-        prompt, 12, use_cache=False
-    )
+    same = model.generate(
+        prompt, 12, use_cache=True, attention=kernel, block_size=8
+    ) == model.generate(prompt, 12, use_cache=False, attention=kernel, block_size=8)
     return {
         "blockwise_vs_reference_max_abs": float(kernel_diff),
         "kv_cache_vs_full_max_abs": float(cache_diff),
@@ -91,10 +102,17 @@ def correctness_checks(model: TinyDecoder) -> dict[str, float | bool]:
     }
 
 
+def failed_checks(checks: dict[str, float | bool]) -> list[str]:
+    """Names of the checks that are outside tolerance (NaN counts as a failure)."""
+    failed = [name for name, tol in TOLERANCES.items() if not checks[name] <= tol]
+    if not checks["cached_generation_matches_uncached"]:
+        failed.append("cached_generation_matches_uncached")
+    return failed
+
+
 def checks_passed(checks: dict[str, float | bool]) -> bool:
     """True when every metric is within its tolerance."""
-    within = all(checks[name] <= tol for name, tol in TOLERANCES.items())
-    return bool(within and checks["cached_generation_matches_uncached"])
+    return not failed_checks(checks)
 
 
 def generation_benchmark(
@@ -134,11 +152,15 @@ def attention_benchmark(cfg: ModelConfig, repeats: int) -> dict[str, dict[str, f
 
 
 def build_report(
-    cfg: ModelConfig, prompt_len: int, new_tokens: int, repeats: int
+    cfg: ModelConfig,
+    prompt_len: int,
+    new_tokens: int,
+    repeats: int,
+    kernel: str = "blockwise",
 ) -> dict[str, object]:
     """Assemble the full JSON-serialisable report."""
     model = TinyDecoder(cfg)
-    checks = correctness_checks(model)
+    checks = correctness_checks(model, kernel)
     train_seq = [i % cfg.vocab_size for i in range(24)]
     losses = train_steps(TorchDecoder.from_numpy(model), train_seq, steps=20)
     return {
@@ -150,6 +172,7 @@ def build_report(
             "platform": platform.platform(),
         },
         "config": asdict(cfg),
+        "kernel_under_test": kernel,
         "correctness": checks,
         "correctness_passed": checks_passed(checks),
         "generation": generation_benchmark(model, prompt_len, new_tokens, repeats),
@@ -168,6 +191,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--new-tokens", type=int, default=64)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--max-seq-len", type=int, default=256)
+    parser.add_argument(
+        "--kernel",
+        choices=KERNEL_NAMES,
+        default="blockwise",
+        help="attention kernel to gate (fault-* kernels are deliberately broken)",
+    )
     parser.add_argument("--out", type=Path, help="also write the JSON report here")
     args = parser.parse_args(argv)
 
@@ -177,9 +206,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("prompt-len must be >= 4 and new-tokens must be >= 1")
 
     cfg = ModelConfig(max_seq_len=args.max_seq_len, seed=args.seed)
-    report = build_report(cfg, args.prompt_len, args.new_tokens, args.repeats)
+    report = build_report(
+        cfg, args.prompt_len, args.new_tokens, args.repeats, args.kernel
+    )
     text = json.dumps(report, indent=2)
     print(text)
     if args.out is not None:
         args.out.write_text(text + "\n")
-    return 0 if report["correctness_passed"] else 1
+    if not report["correctness_passed"]:
+        failed = failed_checks(report["correctness"])
+        print(f"correctness gate FAILED: {', '.join(failed)}", file=sys.stderr)
+        return 1
+    return 0
