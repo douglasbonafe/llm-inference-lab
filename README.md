@@ -5,8 +5,12 @@ in PyTorch and JAX, used to study the parts of LLM inference that matter in
 production: KV-cached decoding, attention kernels, int8 weights, numerical parity
 across backends, a tokenizer pipeline, and a serving-latency probe.
 
-Every fast path is checked against a slower reference, and `python -m inference_lab`
-exits non-zero if any check drifts outside its tolerance.
+The scenario: you are about to ship an optimised decode path (KV cache, a blockwise
+attention kernel, int8 weights) and need proof that it computes the same thing as the
+slow, obviously-correct version. Every fast path is checked against a slower reference,
+`python -m inference_lab` exits non-zero if any check drifts outside its tolerance, and
+CI runs that gate twice: once on the real kernels, where it must pass, and once on two
+deliberately broken kernels, where it must fail.
 
 ## What is in it
 
@@ -21,11 +25,16 @@ exits non-zero if any check drifts outside its tolerance.
 | Tokenizer pipeline | `inference_lab/text.py` | Byte-level BPE trained locally with `tokenizers`, wrapped as a `transformers` fast tokenizer, feeding the decoder. |
 | Serving probe | `inference_lab/serve_bench.py` | Stdlib client for OpenAI-compatible `/v1/completions` endpoints (vLLM, SGLang, llama.cpp `llama-server`). |
 | Benchmark CLI | `inference_lab/bench.py` | Correctness gate, timing, memory, JSON report. |
+| Fault kernels | `inference_lab/faults.py` | Two realistic attention bugs (causal mask off by one; online softmax without the rescale step) used to prove the gate catches them. |
 
 ## Results
 
-Measured on this repo's CPU-only WSL2 machine, seed 0, model with `d_model=64`,
-2 layers, 4 heads, vocab 256 (`results/benchmark.json`, produced by the command below).
+One run of `python -m inference_lab --out results/benchmark.json` on a CPU-only WSL2
+machine, seed 0, model with `d_model=64`, 2 layers,
+4 heads, vocab 256. The correctness numbers are deterministic up to float rounding;
+the timings are from one machine that was shared with other jobs and will differ on
+yours (a run under heavier load gave 1,900 tokens/s). CI checks
+correctness only, never timings.
 
 **Correctness (all within tolerance):**
 
@@ -40,9 +49,9 @@ Measured on this repo's CPU-only WSL2 machine, seed 0, model with `d_model=64`,
 
 **Performance:**
 
-- Greedy decoding, 32-token prompt, 64 new tokens: **~3,300 tokens/s with the KV cache**,
-  **7.7x faster** than recomputing the full prefix at every step.
-- Attention at T=512 (4 heads, head dim 16): blockwise **8.8 ms** vs. reference **15.8 ms**.
+- Greedy decoding, 32-token prompt, 64 new tokens: **~3,400 tokens/s with the KV cache**,
+  **8.2x faster** than recomputing the full prefix at every step.
+- Attention at T=512 (4 heads, head dim 16): blockwise **9.0 ms** vs. reference **15.5 ms**.
   At T=128 the two are about even, which is expected: the blockwise loop pays Python
   overhead that only amortises on longer sequences.
 - Weight memory: **525 KB fp32 → 235 KB** with int8 linear layers. Embeddings stay fp32,
@@ -56,10 +65,41 @@ Measured on this repo's CPU-only WSL2 machine, seed 0, model with `d_model=64`,
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt   # pins torch CPU wheels via the PyTorch index
-python -m pytest                  # 39 tests
+python -m pytest                  # 59 tests, about 30 s on CPU
 python -m flake8 && python -m black --check .
 python -m inference_lab --out results/benchmark.json   # exit 0 = all checks pass
+
+# The same gate with a broken kernel swapped in: exits 1 and names the failed checks
+python -m inference_lab --kernel fault-missing-rescale > /dev/null
 ```
+
+`requirements.txt` pins every package; torch comes from the PyTorch CPU wheel index,
+so no CUDA libraries are downloaded. Nothing else is downloaded at run time: the
+model weights are random and seeded, and the tokenizer is trained locally on a
+nine-sentence corpus.
+
+## Tests and CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request to
+`main`, CPU only, Python 3.12, no secrets: flake8 and black, the pytest suite, the
+correctness gate on the real kernels, and the gate with each `fault-*` kernel, which
+must exit non-zero. The JSON report is uploaded as a build artifact.
+
+What the tests compare against, so a passing test means something:
+
+- Attention: a plain-Python, one-query-at-a-time softmax loop written in the test,
+  PyTorch's `scaled_dot_product_attention`, and the naive kernel. A single decode
+  step at position T-1 must equal the last row of a full prefill.
+- KV cache: logits from cached, chunked decoding must equal full recomputation;
+  greedy tokens must be identical; the cache refuses to overflow.
+- int8: round-trip error within half a quantisation step per column, zero columns,
+  and model logits within 5% relative error; weight bytes are checked against a
+  count derived from the layer shapes.
+- Backends: PyTorch and JAX logits must match NumPy within 1e-4 for fp32 and int8 weights.
+- The gate itself: it passes on `reference` and `blockwise`, fails on each fault kernel,
+  treats NaN as a failure, and the CLI exit code follows.
+- Serving probe: tested against an in-process stub of `/v1/completions`, with and
+  without a `usage` field.
 
 Probe a running server (not started by this repo):
 

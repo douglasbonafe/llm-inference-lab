@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .attention import blockwise_attention, reference_attention
+from .faults import FAULT_KERNELS
 from .quantize import QuantizedWeight, quantize_per_channel
 
 
@@ -71,25 +72,34 @@ def linear(x: np.ndarray, w: np.ndarray | QuantizedWeight) -> np.ndarray:
     """Matrix multiply that accepts either float or int8 weights."""
     if isinstance(w, QuantizedWeight):
         # Scales are per output column, so (x @ q) * scale == x @ (q * scale).
-        # ponytail: int8 is cast to float per call; a real kernel keeps int8
-        # and accumulates in int32. Here the win is memory, not speed.
+        # Note: int8 is cast to float per call; a real kernel keeps int8 and
+        # accumulates in int32. Here the win is memory, not speed.
         return (x @ w.q.astype(x.dtype)) * w.scale
     return x @ w
 
 
-def _attend(
+KERNEL_NAMES = ("reference", "blockwise", *FAULT_KERNELS)
+
+
+def attend(
     kernel: str,
     q: np.ndarray,
     k: np.ndarray,
     v: np.ndarray,
-    offset: int,
+    offset: int | None,
     block_size: int,
 ) -> np.ndarray:
-    """Dispatch to the named attention kernel."""
+    """Dispatch to the named attention kernel.
+
+    ``reference`` and ``blockwise`` are the real kernels; the ``fault-*`` names
+    are the deliberately broken ones from :mod:`inference_lab.faults`.
+    """
     if kernel == "reference":
         return reference_attention(q, k, v, offset)
     if kernel == "blockwise":
         return blockwise_attention(q, k, v, offset, block_size)
+    if kernel in FAULT_KERNELS:
+        return FAULT_KERNELS[kernel](q, k, v, offset, block_size)
     raise ValueError(f"unknown attention kernel {kernel!r}")
 
 
@@ -169,7 +179,7 @@ class TinyDecoder:
         Args:
             tokens: Token ids to process.
             cache: Optional KV cache holding the already-processed prefix.
-            attention: ``"blockwise"`` or ``"reference"``.
+            attention: A name from :data:`KERNEL_NAMES`.
             block_size: Key block size for the blockwise kernel.
 
         Returns:
@@ -197,7 +207,7 @@ class TinyDecoder:
                 v_all = cache.v[layer_idx, :, : offset + t]
             else:
                 k_all, v_all = k, v
-            a = _attend(attention, q, k_all, v_all, offset, block_size)
+            a = attend(attention, q, k_all, v_all, offset, block_size)
             x = x + linear(self._merge_heads(a), p["wo"])
 
             h = rms_norm(x, p["g2"])
