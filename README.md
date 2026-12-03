@@ -1,5 +1,7 @@
 # LLM Inference Lab
 
+> **Demo project, demo pipeline.** This repository is a portfolio demo, so its CI is a demo too. To save GitHub Actions minutes it does not run on every push or pull request: it runs on a schedule, on the 1st and 16th of each month (about every 15 days), and on demand from the Actions tab. To use it as a real gate, add `push` and `pull_request` triggers back to the workflow. GitHub pauses scheduled workflows after 60 days without repository activity; re-enable them from the Actions tab.
+
 A small decoder-only transformer, built from scratch in NumPy and then re-implemented
 in PyTorch and JAX, used to study the parts of LLM inference that matter in
 production: KV-cached decoding, attention kernels, int8 weights, numerical parity
@@ -80,8 +82,7 @@ nine-sentence corpus.
 
 ## Tests and CI
 
-GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request to
-`main`, CPU only, Python 3.12, no secrets: flake8 and black, the pytest suite, the
+GitHub Actions (`.github/workflows/ci.yml`) runs on the 1st and 16th of each month and on demand, CPU only, Python 3.12, no secrets: flake8 and black, the pytest suite, the
 correctness gate on the real kernels, and the gate with each `fault-*` kernel, which
 must exit non-zero. The JSON report is uploaded as a build artifact.
 
